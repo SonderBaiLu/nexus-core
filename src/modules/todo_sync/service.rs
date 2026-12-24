@@ -3,10 +3,13 @@ use std::{collections::HashMap, sync::Arc};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use tokio::sync::broadcast;
+
 use crate::{
     error::AppError,
     modules::todo_sync::{
         dto::{SyncPushRequest, SyncResponse},
+        realtime::{SyncEvent, SyncHub},
         repository::TodoSyncRepository,
     },
 };
@@ -16,11 +19,28 @@ const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 #[derive(Clone)]
 pub struct TodoSyncService {
     repo: Arc<dyn TodoSyncRepository>,
+    hub: SyncHub,
 }
 
 impl TodoSyncService {
     pub fn new(repo: Arc<dyn TodoSyncRepository>) -> Self {
-        Self { repo }
+        Self {
+            repo,
+            hub: SyncHub::new(),
+        }
+    }
+
+    pub fn subscribe(&self, user_id: Uuid) -> broadcast::Receiver<SyncEvent> {
+        self.hub.subscribe(user_id)
+    }
+
+    pub async fn latest_version(&self, user_id: Uuid) -> Result<i64, AppError> {
+        Ok(self
+            .repo
+            .get_state(user_id)
+            .await?
+            .map(|row| row.version)
+            .unwrap_or(0))
     }
 
     pub async fn pull(&self, user_id: Uuid) -> Result<SyncResponse, AppError> {
@@ -50,16 +70,34 @@ impl TodoSyncService {
         validate_state(&req.state)?;
         let _ = req.base_version; // 当前采用 updatedAt 逐实体合并，base_version 仅保留给客户端
 
-        let server_state = self
-            .repo
-            .get_state(user_id)
-            .await?
-            .map(|row| row.state)
+        let stored = self.repo.get_state(user_id).await?;
+        let server_state = stored
+            .as_ref()
+            .map(|row| row.state.clone())
             .unwrap_or_else(empty_state);
         let merged = merge_state(&server_state, &req.state);
-        let saved = self.repo.save_state(user_id, &merged).await?;
         let attachment_ids = self.repo.list_attachment_ids(user_id).await?;
 
+        // 合并结果没有变化时不要写库，也不要广播，避免多端互相同步死循环。
+        if merged == server_state {
+            return Ok(match stored {
+                Some(row) => SyncResponse {
+                    state: row.state,
+                    version: row.version,
+                    updated_at: Some(row.updated_at),
+                    attachment_ids,
+                },
+                None => SyncResponse {
+                    state: merged,
+                    version: 0,
+                    updated_at: None,
+                    attachment_ids,
+                },
+            });
+        }
+
+        let saved = self.repo.save_state(user_id, &merged).await?;
+        self.hub.notify(user_id, saved.version);
         Ok(SyncResponse {
             state: saved.state,
             version: saved.version,
@@ -104,6 +142,8 @@ impl TodoSyncService {
                 data,
             )
             .await?;
+        let version = self.latest_version(user_id).await.unwrap_or(0);
+        self.hub.notify(user_id, version);
         Ok(())
     }
 

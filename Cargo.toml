@@ -5,7 +5,8 @@ edition = "2024"
 
 [dependencies]
 # Web 框架 与 异步运行时
-axum = { version = "0.8.9", features = ["multipart"] }
+axum = { version = "0.8.9", features = ["multipart", "ws"] }
+futures-util = "0.3"
 tokio = { version = "1.53.1", features = ["full"] }
 # 序列化 / 反序列化 (DTO 与 JSON 交互)
 serde = { version = "1.0.229", features = ["derive"] }

@@ -1,10 +1,18 @@
+use std::collections::HashMap;
+
 use axum::{
     body::Body,
-    extract::{Multipart, Path, State},
+    extract::{
+        Multipart, Path, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::{
@@ -12,6 +20,7 @@ use crate::{
     extractors::AuthUser,
     modules::todo_sync::dto::{SyncPushRequest, SyncResponse},
     state::AppState,
+    util::jwt::verify_token,
 };
 
 /// GET /api/v1/todos/sync
@@ -104,4 +113,76 @@ pub async fn download_attachment(
         .body(Body::from(data))
         .map_err(|e| AppError::Internal(format!("构建附件响应失败：{e}")))
         .map(|resp| resp.into_response())
+}
+
+/// GET /api/v1/todos/sync/ws?token=JWT
+/// 实时同步通道：推送 / 附件上传后向该用户所有在线设备广播 sync 事件。
+pub async fn ws(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, AppError> {
+    let token = params
+        .get("token")
+        .ok_or_else(|| AppError::Unauthorized("缺少 token".to_string()))?;
+    let claims = verify_token(token, &state.jwt_secret)?;
+    let user_id = Uuid::parse_str(&claims.sub)
+        .map_err(|_| AppError::Unauthorized("无效的用户凭证标识".to_string()))?;
+    Ok(ws.on_upgrade(move |socket| handle_socket(state, user_id, socket)))
+}
+
+async fn handle_socket(state: AppState, user_id: Uuid, socket: WebSocket) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut rx = state.todo_sync_service.subscribe(user_id);
+
+    let version = state
+        .todo_sync_service
+        .latest_version(user_id)
+        .await
+        .unwrap_or(0);
+    let hello = json!({ "type": "hello", "version": version }).to_string();
+    if sender.send(Message::Text(hello.into())).await.is_err() {
+        return;
+    }
+
+    let mut ping = tokio::time::interval(std::time::Duration::from_secs(25));
+    ping.tick().await; // 跳过 interval 的立即触发
+    loop {
+        tokio::select! {
+            event = rx.recv() => {
+                match event {
+                    Ok(event) => {
+                        let msg = json!({ "type": "sync", "version": event.version }).to_string();
+                        if sender.send(Message::Text(msg.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let msg = json!({ "type": "sync" }).to_string();
+                        if sender.send(Message::Text(msg.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = receiver.next() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Ping(payload))) => {
+                        if sender.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+            _ = ping.tick() => {
+                if sender.send(Message::Ping(Default::default())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
 }
